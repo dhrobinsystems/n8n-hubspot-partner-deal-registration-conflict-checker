@@ -52,6 +52,8 @@ Channel sales programs lose trust fast when partner deal registrations are appro
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](assets/workflow-overview.png)
+
 ### Visual Flow Diagram (Mermaid)
 
 ```mermaid
