@@ -1,0 +1,40 @@
+{
+  "ok": true,
+  "sandbox_mode": true,
+  "registration": {
+    "partner_reference": "zzz_TEST_PARTNER_01",
+    "prospect_domain": "zzz_test_northstar.example.invalid",
+    "prospect_company": "zzz_TEST_Northstar Cloud Ltd",
+    "estimated_amount": 36000
+  },
+  "conflict_evaluation": {
+    "existing_company_found": true,
+    "active_opportunities_count": 1,
+    "attribution_window_days": 90,
+    "conflicts_detected": 2,
+    "conflicts": [
+      {
+        "conflict_type": "ACTIVE_OPPORTUNITY_EXISTS",
+        "active_opportunities_count": 1,
+        "stages": [
+          "presentationscheduled"
+        ]
+      },
+      {
+        "conflict_type": "WITHIN_ATTRIBUTION_WINDOW",
+        "window_days": 90,
+        "age_days": 44,
+        "source": "direct_ae_opportunity"
+      }
+    ],
+    "decision_status": "CHANNEL_CONFLICT_ESCALATED",
+    "approval_status": "CONFLICT_REVIEW_REQUIRED",
+    "target_hubspot_stage": "decisionmakerboughtin"
+  },
+  "hubspot_write": {
+    "status": "SANDBOX_DRY_RUN_SIMULATED",
+    "live_crm_mutation_executed": false,
+    "decision_status": "CHANNEL_CONFLICT_ESCALATED",
+    "target_stage": "decisionmakerboughtin"
+  }
+}
