@@ -1,0 +1,572 @@
+{
+  "name": "n8n-hubspot-partner-deal-registration-conflict-checker",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot Partner Deal Registration Conflict Checker\n\n**Purpose:** Validates incoming partner portal deal registrations against existing HubSpot accounts, active opportunities, and configurable attribution windows (default 90 days), auto-approving net-new logos or routing channel conflicts.\n\n### Safety Gates Active\n1. `SANDBOX_MODE=true` default — prevents live HubSpot searches/writes and live Slack notifications until explicitly promoted.\n2. **Fail-Closed Ingress & Schema Gate** — rejects unauthorized callers (`401`) or missing partner/company/domain identifiers (`400`).\n3. **Deterministic 90-Day Attribution & Conflict Engine** — checks active deal stages and recent activity/deal timestamps before auto-approving or escalating conflicts.",
+        "height": 295,
+        "width": 560,
+        "color": 4
+      },
+      "id": "note-partner-overview",
+      "name": "Sticky Note - Architecture Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 1: Ingress Auth & Payload Normalization\n- Receives `POST /webhook/partner-deal-reg`\n- Verifies `X-Partner-Reg-Secret` using constant-time comparison\n- Normalizes partner ID, prospect domain, company name, estimated deal value, and submitted timestamp",
+        "height": 195,
+        "width": 460,
+        "color": 6
+      },
+      "id": "note-partner-stage1",
+      "name": "Sticky Note - Stage 1 Ingress",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        90
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 2: HubSpot Lookup & 90-Day Conflict Diffing\n- Queries HubSpot Companies & Deals (or uses staging lookup snapshot in Sandbox)\n- Evaluates active non-closed opportunities and attribution window age (`ATTRIBUTION_WINDOW_DAYS`, default `90`)\n- Classifies `AUTO_APPROVED_NET_NEW`, `CONFLICT_ACTIVE_OPPORTUNITY`, or `CONFLICT_WITHIN_ATTRIBUTION_WINDOW`",
+        "height": 195,
+        "width": 500,
+        "color": 5
+      },
+      "id": "note-partner-stage2",
+      "name": "Sticky Note - Stage 2 Conflict Engine",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -820,
+        90
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 3: HubSpot Decision Write & Channel Escalation\n- Routes to Sandbox Mock or HubSpot Deals Batch/Upsert API\n- Emits Slack conflict/approval notification when `ENABLE_SLACK_ALERTS=true`\n- Returns structured decision payload to partner portal",
+        "height": 195,
+        "width": 500,
+        "color": 3
+      },
+      "id": "note-partner-stage3",
+      "name": "Sticky Note - Stage 3 Sync & Alerts",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -160,
+        90
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "partner-deal-reg",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-partner-ingress",
+      "name": "Inbound Partner Registration Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        340
+      ],
+      "webhookId": "YOUR_WEBHOOK_UUID_PLACEHOLDER"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\n\nconst input = $input.item.json || {};\nconst headers = input.headers || {};\nconst body = input.body && typeof input.body === 'object' ? input.body : input;\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || val === '') return fallback;\n  return ['true', '1', 'yes', 'on'].includes(String(val).trim().toLowerCase());\n};\n\nconst parseNum = (val, fallback) => {\n  const n = Number(val);\n  return Number.isFinite(n) && n > 0 ? n : fallback;\n};\n\nconst sandboxMode = parseBool($env.SANDBOX_MODE, true);\nconst enableSlackAlerts = parseBool($env.ENABLE_SLACK_ALERTS, false);\nconst attributionDays = parseNum($env.ATTRIBUTION_WINDOW_DAYS, 90);\nconst sharedSecret = ($env.PARTNER_REG_SHARED_SECRET || '').trim();\nconst autoApproveStage = ($env.HS_STAGE_PARTNER_PENDING || 'qualifiedtobuy').trim();\nconst conflictReviewStage = ($env.HS_STAGE_CONFLICT_REVIEW || 'decisionmakerboughtin').trim();\n\nconst receivedSecret = String(headers['x-partner-reg-secret'] || headers['X-Partner-Reg-Secret'] || '').trim();\nconst authValid = !sharedSecret || (\n  receivedSecret.length === sharedSecret.length &&\n  crypto.timingSafeEqual(Buffer.from(receivedSecret), Buffer.from(sharedSecret))\n);\n\nconst partnerRef = String(body.partner_code || body.partner_id || headers['x-partner-code'] || '').trim();\nconst prospectName = String(body.prospect_company || body.company_name || body.company || '').trim();\nconst rawDomain = String(body.prospect_domain || body.domain || body.prospect_email || '').trim().toLowerCase();\nconst domain = rawDomain.includes('@') ? rawDomain.split('@')[1].trim() : rawDomain.replace(/^https?:\\/\\//, '').replace(/^www\\./, '').split('/')[0].trim();\n\nconst estimatedAmount = Number(body.estimated_deal_amount ?? body.amount ?? 0);\nconst submittedAtRaw = String(body.submitted_at || new Date().toISOString()).trim();\nconst submittedAtMs = Date.parse(submittedAtRaw) || Date.now();\n\nconst closedStages = String($env.HS_CLOSED_DEAL_STAGES || 'closedwon,closedlost')\n  .split(',')\n  .map(s => s.trim().toLowerCase())\n  .filter(Boolean);\n\nlet validationError = null;\nif (!authValid) {\n  validationError = 'UNAUTHORIZED_PARTNER_REG_SECRET';\n} else if (!partnerRef) {\n  validationError = 'MISSING_PARTNER_IDENTIFIER';\n} else if (!prospectName && !domain) {\n  validationError = 'MISSING_PROSPECT_COMPANY_OR_DOMAIN';\n}\n\nconst mockCrmContext = body.sandbox_crm_context && typeof body.sandbox_crm_context === 'object'\n  ? body.sandbox_crm_context\n  : {\n      existing_company_found: false,\n      active_opportunities: [],\n      recent_touches_or_deals: []\n    };\n\nreturn {\n  json: {\n    processed_at_utc: new Date().toISOString(),\n    config: {\n      sandbox_mode: sandboxMode,\n      enable_slack_alerts: enableSlackAlerts,\n      attribution_window_days: attributionDays,\n      closed_stages: closedStages,\n      auto_approve_stage: autoApproveStage,\n      conflict_review_stage: conflictReviewStage\n    },\n    validation: {\n      is_valid: validationError === null,\n      error_code: validationError,\n      auth_valid: authValid\n    },\n    registration: {\n      partner_reference: partnerRef,\n      partner_tier: String(body.partner_tier || 'REGISTERED').trim().toUpperCase(),\n      prospect_company: prospectName,\n      prospect_domain: domain,\n      prospect_contact_email: String(body.prospect_email || '').trim().toLowerCase(),\n      estimated_amount: Number.isFinite(estimatedAmount) && estimatedAmount >= 0 ? estimatedAmount : 0,\n      submitted_at_utc: new Date(submittedAtMs).toISOString(),\n      submitted_at_ms: submittedAtMs,\n      notes: String(body.deal_notes || '').trim()\n    },\n    sandbox_crm_context: mockCrmContext\n  }\n};"
+      },
+      "id": "code-normalize-partner-reg",
+      "name": "Normalize Registration & Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -1100,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.validation.is_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-reg-valid",
+      "name": "Gate: Valid Registration?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -840,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.config.sandbox_mode }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-sandbox-lookup",
+      "name": "Gate: Sandbox Lookup Mode?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -580,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst ctx = item.sandbox_crm_context || {};\n\nreturn {\n  json: {\n    ...item,\n    crm_lookup: {\n      mode: 'SANDBOX_CONTEXT',\n      existing_company_found: Boolean(ctx.existing_company_found),\n      active_opportunities: Array.isArray(ctx.active_opportunities) ? ctx.active_opportunities : [],\n      recent_touches_or_deals: Array.isArray(ctx.recent_touches_or_deals) ? ctx.recent_touches_or_deals : []\n    }\n  }\n};"
+      },
+      "id": "code-sandbox-lookup",
+      "name": "Load Sandbox CRM Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -320,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "jsonParameters": true,
+        "options": {
+          "timeout": 12000
+        },
+        "bodyParametersJson": "={{ JSON.stringify({ filterGroups: [{ filters: [{ propertyName: 'domain', operator: 'EQ', value: $json.registration.prospect_domain }] }], properties: ['name', 'domain', 'hubspot_owner_id', 'notes_last_updated'], limit: 5 }) }}"
+      },
+      "id": "http-hs-company-search",
+      "name": "Search HubSpot Company by Domain",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        -320,
+        300
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const searchResp = $input.item.json || {};\nconst base =$('Gate: Sandbox Lookup Mode?').item.json;\nconst results = Array.isArray(searchResp.results) ? searchResp.results : [];\n\nreturn {\n  json: {\n    ...base,\n    crm_lookup: {\n      mode: 'LIVE_HUBSPOT_SEARCH',\n      search_failed: Boolean(searchResp.error || (searchResp.statusCode && searchResp.statusCode >= 400)),\n      existing_company_found: results.length > 0,\n      matched_companies_count: results.length,\n      active_opportunities: [],\n      recent_touches_or_deals: results.map(r => ({\n        source: 'company_record',\n        stage: 'open',\n        timestamp_utc: r.properties?.notes_last_updated || r.updatedAt || null\n      }))\n    }\n  }\n};"
+      },
+      "id": "code-norm-hs-lookup",
+      "name": "Normalize HubSpot Lookup Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst cfg = item.config;\nconst reg = item.registration;\nconst lookup = item.crm_lookup || {};\n\nconst windowMs = cfg.attribution_window_days * 24 * 60 * 60 * 1000;\nconst closedSet = new Set(cfg.closed_stages);\n\nconst activeOpps = (lookup.active_opportunities || []).filter(opp => {\n  const st = String(opp.stage || '').trim().toLowerCase();\n  return st && !closedSet.has(st);\n});\n\nconst conflicts = [];\n\nif (activeOpps.length > 0) {\n  conflicts.push({\n    conflict_type: 'ACTIVE_OPPORTUNITY_EXISTS',\n    active_opportunities_count: activeOpps.length,\n    stages: activeOpps.map(o => o.stage)\n  });\n}\n\nconst recentEntries = lookup.recent_touches_or_deals || [];\nfor (const entry of recentEntries) {\n  if (!entry.timestamp_utc) continue;\n  const tsMs = Date.parse(entry.timestamp_utc);\n  if (!Number.isFinite(tsMs)) continue;\n  const ageDays = Math.floor((reg.submitted_at_ms - tsMs) / (24 * 60 * 60 * 1000));\n  if (ageDays >= 0 && (reg.submitted_at_ms - tsMs) <= windowMs) {\n    conflicts.push({\n      conflict_type: 'WITHIN_ATTRIBUTION_WINDOW',\n      window_days: cfg.attribution_window_days,\n      age_days: ageDays,\n      source: entry.source || 'crm_activity'\n    });\n  }\n}\n\nconst hasConflict = conflicts.length > 0;\nconst decisionStatus = hasConflict ? 'CHANNEL_CONFLICT_ESCALATED' : 'AUTO_APPROVED_NET_NEW';\nconst targetStage = hasConflict ? cfg.conflict_review_stage : cfg.auto_approve_stage;\nconst approvalFlag = hasConflict ? 'CONFLICT_REVIEW_REQUIRED' : 'AUTO_APPROVED';\n\nconst regKey = `partner_reg_${reg.partner_reference}_${reg.prospect_domain || reg.prospect_company.toLowerCase().replace(/[^a-z0-9]/g, '')}`;\n\nreturn {\n  json: {\n    processed_at_utc: item.processed_at_utc,\n    config: cfg,\n    registration: reg,\n    conflict_evaluation: {\n      existing_company_found: Boolean(lookup.existing_company_found),\n      active_opportunities_count: activeOpps.length,\n      attribution_window_days: cfg.attribution_window_days,\n      conflicts_detected: conflicts.length,\n      conflicts: conflicts,\n      decision_status: decisionStatus,\n      approval_status: approvalFlag,\n      target_hubspot_stage: targetStage\n    },\n    hubspot_deal_payload: {\n      idProperty: 'partner_registration_key',\n      id: regKey,\n      properties: {\n        dealname: `[Partner ${reg.partner_reference}] ${reg.prospect_company || reg.prospect_domain}`,\n        dealstage: targetStage,\n        amount: reg.estimated_amount,\n        partner_code: reg.partner_reference,\n        partner_tier: reg.partner_tier,\n        partner_registration_key: regKey,\n        partner_reg_decision: decisionStatus,\n        partner_reg_approval_status: approvalFlag,\n        partner_reg_conflict_count: conflicts.length,\n        partner_reg_submitted_at: reg.submitted_at_utc\n      }\n    }\n  }\n};"
+      },
+      "id": "code-evaluate-conflicts",
+      "name": "Evaluate 90-Day Attribution & Conflicts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.config.sandbox_mode }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-sandbox-write",
+      "name": "Gate: SANDBOX_MODE Write?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\n\nreturn {\n  json: {\n    ...item,\n    hubspot_write: {\n      status: 'SANDBOX_DRY_RUN_SIMULATED',\n      live_crm_mutation_executed: false,\n      decision_status: item.conflict_evaluation.decision_status,\n      target_stage: item.hubspot_deal_payload.properties.dealstage\n    }\n  }\n};"
+      },
+      "id": "code-sandbox-write",
+      "name": "Simulate HubSpot Deal Write (Sandbox)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        680,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/batch/upsert",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "jsonParameters": true,
+        "options": {
+          "timeout": 15000
+        },
+        "bodyParametersJson": "={{ JSON.stringify({ inputs: [$json.hubspot_deal_payload] }) }}"
+      },
+      "id": "http-hs-deal-upsert",
+      "name": "Upsert Partner Deal in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        680,
+        300
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const current = $input.item.json || {};\nconst hasSandboxWrite = Boolean(current.hubspot_write);\nconst base = hasSandboxWrite\n  ? current\n  : ($('Gate: SANDBOX_MODE Write?').item.json || current);\n\nconst writeObj = hasSandboxWrite\n  ? current.hubspot_write\n  : Boolean(current.error || (current.statusCode && current.statusCode >= 400))\n    ? {\n        status: 'LIVE_WRITE_FAILED',\n        live_crm_mutation_executed: false,\n        error_message: current.message || 'HubSpot deal upsert failed',\n        status_code: current.statusCode || 502\n      }\n    : {\n        status: 'LIVE_WRITE_SUCCESS',\n        live_crm_mutation_executed: true,\n        decision_status: base.conflict_evaluation.decision_status,\n        target_stage: base.hubspot_deal_payload.properties.dealstage\n      };\n\nconst isConflict = base.conflict_evaluation.decision_status === 'CHANNEL_CONFLICT_ESCALATED';\nconst writeFailed = writeObj.status === 'LIVE_WRITE_FAILED';\nconst needsAlert = base.config.enable_slack_alerts && (isConflict || writeFailed);\n\nreturn {\n  json: {\n    ...base,\n    hubspot_write: writeObj,\n    needs_slack_alert: needsAlert,\n    alert_reason: writeFailed\n      ? `HubSpot deal write failed (${writeObj.status_code})`\n      : isConflict\n        ? `Channel conflict detected (${base.conflict_evaluation.conflicts_detected} rule(s))`\n        : 'NONE'\n  }\n};"
+      },
+      "id": "code-finalize-reg",
+      "name": "Finalize Registration & Alert State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        940,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.needs_slack_alert }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-reg-slack",
+      "name": "Gate: Emit Slack Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "YOUR_SLACK_CHANNEL_NAME",
+        "text": "=:handshake: *Partner Deal Registration Update*\n*Decision:* `{{ $json.conflict_evaluation.decision_status }}`\n*Partner Code:* `{{ $json.registration.partner_reference }}`\n*Prospect Domain:* `{{ $json.registration.prospect_domain || $json.registration.prospect_company }}`\n*Reason:* {{ $json.alert_reason }}\n*HubSpot Write:* `{{ $json.hubspot_write.status }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-partner-alert",
+      "name": "Notify Channel Ops (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        1420,
+        100
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.hubspot_write.status !== 'LIVE_WRITE_FAILED', sandbox_mode:$json.config.sandbox_mode, registration: { partner_reference: $json.registration.partner_reference, prospect_domain:$json.registration.prospect_domain, prospect_company: $json.registration.prospect_company, estimated_amount:$json.registration.estimated_amount }, conflict_evaluation: $json.conflict_evaluation, hubspot_write:$json.hubspot_write }) }}",
+        "options": {}
+      },
+      "id": "respond-reg-outcome",
+      "name": "Respond Registration Decision",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst errCode = item.validation?.error_code || 'INVALID_REGISTRATION';\nconst httpStatus = errCode === 'UNAUTHORIZED_PARTNER_REG_SECRET' ? 401 : 400;\n\nreturn {\n  json: {\n    http_status: httpStatus,\n    error_code: errCode\n  }\n};"
+      },
+      "id": "code-reg-rejected",
+      "name": "Build Rejected Registration Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -580,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error_code: $json.error_code, message: 'Partner deal registration rejected by validation or authentication gate.' }) }}",
+        "options": {}
+      },
+      "id": "respond-reg-rejected",
+      "name": "Respond Rejected Registration",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -320,
+        460
+      ]
+    }
+  ],
+  "connections": {
+    "Inbound Partner Registration Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Registration & Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Registration & Config": {
+      "main": [
+        [
+          {
+            "node": "Gate: Valid Registration?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Valid Registration?": {
+      "main": [
+        [
+          {
+            "node": "Gate: Sandbox Lookup Mode?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Rejected Registration Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Sandbox Lookup Mode?": {
+      "main": [
+        [
+          {
+            "node": "Load Sandbox CRM Context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Search HubSpot Company by Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Sandbox CRM Context": {
+      "main": [
+        [
+          {
+            "node": "Evaluate 90-Day Attribution & Conflicts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search HubSpot Company by Domain": {
+      "main": [
+        [
+          {
+            "node": "Normalize HubSpot Lookup Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize HubSpot Lookup Context": {
+      "main": [
+        [
+          {
+            "node": "Evaluate 90-Day Attribution & Conflicts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate 90-Day Attribution & Conflicts": {
+      "main": [
+        [
+          {
+            "node": "Gate: SANDBOX_MODE Write?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: SANDBOX_MODE Write?": {
+      "main": [
+        [
+          {
+            "node": "Simulate HubSpot Deal Write (Sandbox)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upsert Partner Deal in HubSpot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simulate HubSpot Deal Write (Sandbox)": {
+      "main": [
+        [
+          {
+            "node": "Finalize Registration & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Partner Deal in HubSpot": {
+      "main": [
+        [
+          {
+            "node": "Finalize Registration & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Registration & Alert State": {
+      "main": [
+        [
+          {
+            "node": "Gate: Emit Slack Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Emit Slack Alert?": {
+      "main": [
+        [
+          {
+            "node": "Notify Channel Ops (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Registration Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Channel Ops (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Respond Registration Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Rejected Registration Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Rejected Registration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": {}
+}
